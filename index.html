@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Upcoming Renewals Audit</title>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.1/package/dist/xlsx.full.min.js"></script>
+  <style>
+    :root { --bg: #0d3b66; --bg2: #1a5a8a; --border: #e0e0e0; --row: #f8f9fa; --hover: #eef4f9; }
+    * { box-sizing: border-box; }
+    body { font-family: 'Segoe UI', system-ui, sans-serif; max-width: 960px; margin: 0 auto; padding: 24px; color: #1a1a1a; }
+    h1 { font-size: 1.5rem; color: var(--bg); margin-bottom: 0.5rem; }
+    .subtitle { color: #555; font-size: 0.9rem; margin-bottom: 1.5rem; }
+    .upload-section { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; margin-bottom: 24px; padding: 16px; background: var(--row); border-radius: 8px; border: 1px solid var(--border); }
+    .upload-box { display: flex; flex-direction: column; gap: 6px; }
+    .upload-box label { font-weight: 600; font-size: 0.9rem; }
+    .upload-box input[type="file"] { font-size: 0.85rem; }
+    .upload-box input[type="date"] { padding: 6px 10px; font-size: 0.9rem; }
+    button { padding: 8px 16px; background: var(--bg); color: #fff; border: none; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 0.9rem; }
+    button:hover { background: var(--bg2); }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin-top: 8px; }
+    th { text-align: left; padding: 10px 12px; background: var(--bg); color: #fff; font-weight: 600; }
+    td { padding: 8px 12px; border-bottom: 1px solid var(--border); }
+    tbody tr:nth-child(even) { background: var(--row); }
+    tbody tr:hover { background: var(--hover); }
+    .date-col { white-space: nowrap; }
+    .section { margin-bottom: 28px; }
+    .section h2 { font-size: 1.1rem; color: var(--bg); margin-bottom: 8px; }
+    .missing { background: #fff8e6 !important; }
+    .empty { color: #888; font-style: italic; padding: 16px; }
+    .footer { margin-top: 2rem; font-size: 0.8rem; color: #666; }
+  </style>
+</head>
+<body>
+  <h1>Upcoming Renewals Audit</h1>
+  <p class="subtitle">Upload your Compliance Dashboard Excel and optional export CSV to see renewals in the next 90 days and compare with the export.</p>
+
+  <div class="upload-section">
+    <div class="upload-box">
+      <label for="excel">Dashboard Excel (.xlsx)</label>
+      <input type="file" id="excel" accept=".xlsx,.xls" />
+    </div>
+    <div class="upload-box">
+      <label for="csv">Export CSV (optional – Provider RN Renewals)</label>
+      <input type="file" id="csv" accept=".csv" />
+    </div>
+    <div class="upload-box">
+      <label for="asOf">From date (90 days from)</label>
+      <input type="date" id="asOf" />
+    </div>
+    <button type="button" id="go">Load & compare</button>
+  </div>
+
+  <div class="section">
+    <h2>Renewals in next 90 days</h2>
+    <div id="tableWrap"></div>
+  </div>
+
+  <div class="section" id="missingSection">
+    <h2>Missing from export</h2>
+    <p class="subtitle" style="margin-bottom:8px">These renewals are in the dashboard but not in the export CSV (e.g. often February renewals).</p>
+    <div id="missingWrap"></div>
+  </div>
+
+  <p class="footer">Data stays in your browser. No upload to any server. Source: <a href="https://github.com/draphael123/upcoming-renewals-audit">upcoming-renewals-audit</a></p>
+
+  <script>
+    (function () {
+      const asOfEl = document.getElementById('asOf');
+      asOfEl.value = new Date().toISOString().slice(0, 10);
+
+      function parseExcel(file) {
+        return new Promise((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = function (e) {
+            try {
+              const wb = XLSX.read(e.target.result, { type: 'array' });
+              const sheetName = wb.SheetNames.find(n => /provider.*rn.*renewal/i.test(n)) || wb.SheetNames[0];
+              const ws = wb.Sheets[sheetName];
+              const data = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+              resolve({ data, sheetName });
+            } catch (err) {
+              reject(err);
+            }
+          };
+          r.onerror = () => reject(new Error('Failed to read file'));
+          r.readAsArrayBuffer(file);
+        });
+      }
+
+      function parseCSV(file) {
+        return new Promise((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = function (e) {
+            const text = e.target.result;
+            const lines = text.split(/\r?\n/).filter(Boolean);
+            const rows = lines.map(line => {
+              const out = [];
+              let cur = '', inQ = false;
+              for (let i = 0; i < line.length; i++) {
+                const c = line[i];
+                if (c === '"') { inQ = !inQ; continue; }
+                if (!inQ && (c === ',' || c === '\t')) { out.push(cur.trim()); cur = ''; continue; }
+                cur += c;
+              }
+              out.push(cur.trim());
+              return out;
+            });
+            resolve(rows);
+          };
+          r.onerror = () => reject(new Error('Failed to read CSV'));
+          r.readAsText(file, 'UTF-8');
+        });
+      }
+
+      function findRenewalsFromSheet(data) {
+        const headerRow = data.findIndex(row => row && row.length && /provider/i.test(String(row[0])) && /state|expires/i.test((row.join(' ') || '')));
+        const startRow = headerRow >= 0 ? headerRow + 1 : 1;
+        const headers = data[headerRow >= 0 ? headerRow : 0].map(h => String(h || '').trim().toLowerCase());
+        const getCol = (name) => {
+          const i = headers.findIndex(h => h.includes(name));
+          return i >= 0 ? i : (name.includes('provider') ? 0 : name.includes('state') ? 1 : name.includes('license') ? 3 : name.includes('expir') ? 5 : name.includes('assign') ? 6 : -1);
+        };
+        const pCol = getCol('provider') >= 0 ? getCol('provider') : 0;
+        const sCol = getCol('state') >= 0 ? getCol('state') : 1;
+        const lCol = getCol('license') >= 0 ? getCol('license') : 3;
+        const eCol = getCol('expir') >= 0 ? getCol('expir') : 5;
+        const aCol = getCol('assign') >= 0 ? getCol('assign') : 6;
+
+        const renewals = [];
+        for (let i = startRow; i < data.length; i++) {
+          const row = data[i];
+          const provider = row && row[pCol] != null ? String(row[pCol]).trim() : '';
+          const state = row && row[sCol] != null ? String(row[sCol]).trim() : '';
+          const license = row && row[lCol] != null ? String(row[lCol]).trim() : '';
+          let exp = row && row[eCol] != null ? row[eCol] : null;
+          const assigned = row && row[aCol] != null ? String(row[aCol]).trim() : '';
+          if (!provider) continue;
+          if (exp && typeof exp === 'number') exp = XLSX.SSF.parse_date_code(exp);
+          if (exp && exp instanceof Date) exp = exp;
+          else if (exp && typeof exp === 'object' && exp.y != null) exp = new Date(exp.y, (exp.m || 1) - 1, exp.d || 1);
+          else if (exp) exp = new Date(exp);
+          if (!exp || isNaN(exp.getTime())) continue;
+          renewals.push({ provider, state, license, expires: exp, assigned });
+        }
+        return renewals;
+      }
+
+      function renewalsFromCSV(rows) {
+        const set = new Set();
+        const first = rows[0] || [];
+        const nameIdx = first.findIndex(c => /provider|name/i.test(String(c)));
+        const stateIdx = first.findIndex(c => /state/i.test(String(c)));
+        const typeIdx = first.findIndex(c => /license type/i.test(String(c)));
+        const dateIdx = first.findIndex(c => /expir/i.test(String(c)));
+        for (let i = 1; i < rows.length; i++) {
+          const r = rows[i];
+          const name = (r[nameIdx] != null ? String(r[nameIdx]) : '').trim();
+          const state = (r[stateIdx] != null ? String(r[stateIdx]) : '').trim().replace(/\s+/g, ' ').slice(0, 2);
+          const type = (r[typeIdx] != null ? String(r[typeIdx]) : '').trim();
+          let d = r[dateIdx];
+          if (!name || !type) continue;
+          if (d) {
+            d = new Date(d);
+            if (isNaN(d.getTime())) continue;
+          }
+          const key = `${name.toUpperCase()}|${(state || '').toUpperCase()}|${(type || '').toUpperCase()}`;
+          set.add(key);
+        }
+        return set;
+      }
+
+      function key(r) {
+        return `${(r.provider || '').toUpperCase()}|${(r.state || '').toString().trim().toUpperCase().slice(0, 2)}|${(r.license || '').toUpperCase()}`;
+      }
+
+      function formatDate(d) {
+        return d.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+      }
+
+      document.getElementById('go').onclick = async function () {
+        const excelFile = document.getElementById('excel').files[0];
+        const csvFile = document.getElementById('csv').files[0];
+        const asOf = new Date(document.getElementById('asOf').value);
+        if (!excelFile) { alert('Please select the Dashboard Excel file.'); return; }
+        const end = new Date(asOf);
+        end.setDate(end.getDate() + 90);
+
+        const tableWrap = document.getElementById('tableWrap');
+        const missingWrap = document.getElementById('missingWrap');
+        tableWrap.innerHTML = '<p class="empty">Loading…</p>';
+        missingWrap.innerHTML = '';
+
+        try {
+          const { data } = await parseExcel(excelFile);
+          const all = findRenewalsFromSheet(data);
+          const inRange = all.filter(r => r.expires >= asOf && r.expires <= end).sort((a, b) => a.expires - b.expires);
+
+          let csvSet = null;
+          if (csvFile) {
+            const csvRows = await parseCSV(csvFile);
+            csvSet = renewalsFromCSV(csvRows);
+          }
+
+          if (inRange.length === 0) {
+            tableWrap.innerHTML = '<p class="empty">No renewals in the next 90 days from the selected date.</p>';
+          } else {
+            tableWrap.innerHTML = `
+              <table>
+                <thead><tr><th>Expiration date</th><th>Provider</th><th>State</th><th>License type</th><th>Assigned</th></tr></thead>
+                <tbody>
+                  ${inRange.map(r => {
+                    const missing = csvSet && !csvSet.has(key(r));
+                    return `<tr${missing ? ' class="missing"' : ''}><td class="date-col">${formatDate(r.expires)}</td><td>${escapeHtml(r.provider)}</td><td>${escapeHtml(r.state)}</td><td>${escapeHtml(r.license)}</td><td>${escapeHtml(r.assigned)}</td></tr>`;
+                  }).join('')}
+                </tbody>
+              </table>`;
+          }
+
+          if (csvSet && inRange.length) {
+            const missing = inRange.filter(r => !csvSet.has(key(r)));
+            if (missing.length === 0) {
+              missingWrap.innerHTML = '<p class="empty">All renewals in range are present in the export.</p>';
+            } else {
+              missingWrap.innerHTML = `
+                <table>
+                  <thead><tr><th>Expiration date</th><th>Provider</th><th>State</th><th>License type</th><th>Assigned</th></tr></thead>
+                  <tbody>
+                    ${missing.map(r => `<tr><td class="date-col">${formatDate(r.expires)}</td><td>${escapeHtml(r.provider)}</td><td>${escapeHtml(r.state)}</td><td>${escapeHtml(r.license)}</td><td>${escapeHtml(r.assigned)}</td></tr>`).join('')}
+                  </tbody>
+                </table>`;
+            }
+          } else if (!csvFile) {
+            missingWrap.innerHTML = '<p class="empty">Upload an export CSV to see renewals missing from the export.</p>';
+          }
+        } catch (err) {
+          tableWrap.innerHTML = '<p class="empty" style="color:#c00">Error: ' + escapeHtml(err.message) + '</p>';
+        }
+      };
+
+      function escapeHtml(s) {
+        if (s == null) return '';
+        const div = document.createElement('div');
+        div.textContent = s;
+        return div.innerHTML;
+      }
+    })();
+  </script>
+</body>
+</html>
